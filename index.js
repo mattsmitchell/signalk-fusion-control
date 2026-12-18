@@ -10,7 +10,7 @@ const zones = ['salon', 'cockpit', 'bow', 'tower']
 
 module.exports = function (app) {
   const plugin = {id, name: 'Fusion Control',
-    description: 'Monitor and control Fusion native Ethernet zone volumes'}
+    description: 'Monitor and control Fusion native Ethernet zone volumes and sources'}
   let client = null
   let active = false
   let generation = 0
@@ -18,6 +18,7 @@ module.exports = function (app) {
   let base = ''
   let paths = []
   let retry, serial, scan
+  let lastSourceReportAt = 0
   const publish = (values) => app.handleMessage(id, {
     context: 'vessels.self', updates: [{source: {label: id}, timestamp: new Date().toISOString(), values}]
   })
@@ -29,12 +30,18 @@ module.exports = function (app) {
       instance: {type: 'string', title: 'Stable Signal K device ID (not the stereo display name)', default: 'helm', pattern: '^[a-z][a-z0-9_-]*$'},
       zoneIds: {type: 'array', title: 'Stable IDs for zones 1–4', minItems: 4, maxItems: 4, uniqueItems: true,
         items: {type: 'string', pattern: '^[a-z][a-z0-9_-]*$'}, default: zones},
-      allowWrites: {type: 'boolean', title: 'Enable volume control via authorized Signal K PUTs', default: false}
+      allowWrites: {type: 'boolean', title: 'Enable volume control via authorized Signal K PUTs', default: false},
+      allowSourceWrites: {type: 'boolean', title: 'Enable source selection via authorized Signal K PUTs', default: false}
     }
   }
   function report(s) {
+    lastSourceReportAt = Date.now()
     const values = [{path: base + '.online', value: s.online},
       {path: base + '.name', value: s.name}]
+    values.push({path: base + '.sources', value: s.online ? s.sources ?? [] : null},
+      {path: base + '.source.id', value: s.online ? s.sourceId ?? null : null},
+      {path: base + '.source.name', value: s.online ? s.source?.name ?? null : null},
+      {path: base + '.source.nativeName', value: s.online ? s.source?.nativeName ?? null : null})
     for (const field of ['title', 'artist', 'album'])
       values.push({path: base + '.track.' + field, value: s.online ? s.track?.[field] ?? null : null})
     for (let i = 0; i < 4; i++) {
@@ -47,13 +54,14 @@ module.exports = function (app) {
     values.push({path: base + '.zoneVolumes', value: s.online ? s.levels : null})
     publish(values)
   }
-  function register(path, validate, run) {
+  function register(path, validate, run, kind = 'volume', permission = 'allowWrites') {
     const registeredGeneration = generation
     app.registerActionHandler('vessels.self', path, (_context, _path, value, callback) => {
       if (!active || registeredGeneration !== generation || !client?.online) return done(503, 'Fusion unavailable')
-      if (config.allowWrites !== true) return done(403, 'Fusion volume writes disabled')
-      if (!validate(value)) return done(400, 'Invalid volume value or above configured limit')
-      if (client.pending) return done(409, 'Another volume command is pending')
+      if (config[permission] !== true) return done(403, 'Fusion ' + kind + ' writes disabled')
+      if (kind === 'source' && client.source === null) return done(503, 'Fusion source state unavailable')
+      if (!validate(value)) return done(400, kind === 'source' ? 'Invalid or unadvertised source ID' : 'Invalid volume value or above configured limit')
+      if (client.pending) return done(409, 'Another Fusion command is pending')
       if (typeof callback !== 'function') return done(500, 'Signal K completion callback unavailable')
       run(value).then(() => callback(done(200, 'Confirmed by Fusion')),
         err => callback(done(502, err.message)))
@@ -67,6 +75,13 @@ module.exports = function (app) {
       if (client !== current) return
       report(s)
       if (s.online) app.setPluginStatus?.('Connected to ' + host)
+    })
+    // Refresh the authoritative source value while native heartbeats arrive.
+    // No extra network requests or volume/metadata traffic for the heartbeat.
+    current.on('heartbeat', sourceId => {
+      if (client !== current || sourceId === null || Date.now() - lastSourceReportAt < 10000) return
+      lastSourceReportAt = Date.now()
+      publish([{path: base + '.source.id', value: sourceId}])
     })
     current.on('diagnostic', msg => app.debug?.('Fusion: ' + msg))
     if (!config.host) current.once('disconnected', () => {
@@ -109,7 +124,7 @@ module.exports = function (app) {
   }
   plugin.start = (options = {}) => {
     if (active) plugin.stop()
-    config = {host: '', instance: 'helm', zoneIds: zones, allowWrites: false, ...options}
+    config = {host: '', instance: 'helm', zoneIds: zones, allowWrites: false, allowSourceWrites: false, ...options}
     config.host = (config.host || '').trim()
     serial = (config.esn || '').trim()
     const slug = v => typeof v === 'string' && /^[a-z][a-z0-9_-]*$/.test(v)
@@ -131,7 +146,10 @@ module.exports = function (app) {
       register(base + '.zoneVolumes',
         v => validVector(v) && v.every((n,i) => n <= client.limits[i]),
         v => client.setAll(v))
-    } else app.error?.('Signal K action handlers unavailable; volume control disabled')
+      register(base + '.source.id',
+        v => Number.isInteger(v) && client.sources.has(v),
+        v => client.setSource(v), 'source', 'allowSourceWrites')
+    } else app.error?.('Signal K action handlers unavailable; control disabled')
     report({online:false, name:null, zoneNames:[null,null,null,null]})
     if (config.host) connect(config.host, generation)
     else search(generation)
