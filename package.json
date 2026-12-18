@@ -1,0 +1,13 @@
+{
+  "name": "signalk-fusion-control",
+  "version": "0.1.0",
+  "description": "Signal K monitoring and control of Fusion Ethernet stereos",
+  "main": "index.js",
+  "license": "UNLICENSED",
+  "keywords": ["signalk-node-server-plugin", "signalk-plugin", "fusion", "marine-audio"],
+  "signalk": {"displayName": "Fusion Control"},
+  "signalk-plugin-enabled-by-default": false,
+  "engines": {"node": ">=20"},
+  "scripts": {"test": "node --test", "discover": "node lib/discovery.js"},
+  "repository": {"type": "git", "url": "https://github.com/mattsmitchell/signalk-fusion-control.git"}
+}
