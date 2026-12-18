@@ -131,3 +131,33 @@ test('authorized action confirms the actual stereo response', async t => {
     assert.deepEqual(socket.levels,[3,3,8,10])
   } finally {plugin.stop()}
 })
+
+const discovery = require('../lib/discovery')
+const radio = {host:'10.1.2.3',esn:'123'}
+for (const [label, radios, options, expected] of [
+  ['single radio', [radio], {}, radio.host],
+  ['no radio', [], {}, null],
+  ['ambiguous radios', [radio,{host:'10.1.2.4',esn:'456'}], {}, null],
+  ['selected ESN', [radio,{host:'10.1.2.4',esn:'456'}], {esn:'456'}, '10.1.2.4'],
+  ['missing ESN', [radio], {esn:'456'}, null],
+  ['manual override', [], {host:'10.1.2.5'}, '10.1.2.5']
+]) test('discovery: '+label, async t => {
+  const probe=t.mock.method(discovery,'discover',async ()=>radios)
+  const connect=t.mock.method(net,'createConnection',()=>new MockSocket())
+  const plugin=makePlugin({handleMessage:()=>{}})
+  try {
+    plugin.start(options)
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(probe.mock.callCount(),options.host ? 0 : 1)
+    assert.equal(connect.mock.calls[0]?.arguments[0].host ?? null,expected)
+  } finally {plugin.stop()}
+})
+test('late discovery cannot connect after stop',async t=>{
+  t.mock.method(discovery,'discover',async ()=>[radio])
+  const connect=t.mock.method(net,'createConnection',()=>new MockSocket())
+  const plugin=makePlugin({handleMessage:()=>{}})
+  plugin.start()
+  plugin.stop()
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(connect.mock.callCount(),0)
+})

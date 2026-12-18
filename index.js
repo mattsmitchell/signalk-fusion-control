@@ -1,6 +1,7 @@
 'use strict'
 const {FusionClient} = require('./lib/client')
 const {MAX_LEVEL, validVector} = require('./lib/protocol')
+const discovery = require('./lib/discovery')
 const net = require('node:net')
 
 const id = 'signalk-fusion-control'
@@ -16,13 +17,16 @@ module.exports = function (app) {
   let config = {}
   let base = ''
   let paths = []
+  let retry, serial, scan
   const publish = (values) => app.handleMessage(id, {
     context: 'vessels.self', updates: [{source: {label: id}, timestamp: new Date().toISOString(), values}]
   })
   plugin.schema = {
     type: 'object',
     properties: {
-      host: {type: 'string', title: 'Fusion IPv4 address', default: ''},
+      host: {type: 'string', title: 'Fusion IPv4 override (blank for automatic discovery)', default: ''},
+      broadcast: {type: 'string', title: 'Discovery broadcast IPv4 address', default: '255.255.255.255'},
+      esn: {type: 'string', title: 'Optional radio ESN for automatic discovery', default: ''},
       instance: {type: 'string', title: 'Stable Signal K device ID (not the stereo display name)', default: 'helm', pattern: '^[a-z][a-z0-9_-]*$'},
       zoneIds: {type: 'array', title: 'Stable IDs for zones 1–4', minItems: 4, maxItems: 4, uniqueItems: true,
         items: {type: 'string', pattern: '^[a-z][a-z0-9_-]*$'}, default: zones},
@@ -55,18 +59,66 @@ module.exports = function (app) {
       return {state: 'PENDING', statusCode: 202}
     })
   }
+  function connect(host, gen) {
+    const current = new FusionClient({host})
+    client = current
+    current.on('status', s => {
+      if (client !== current) return
+      report(s)
+      if (s.online) app.setPluginStatus?.('Connected to ' + host)
+    })
+    current.on('diagnostic', msg => app.debug?.('Fusion: ' + msg))
+    if (!config.host) current.once('disconnected', () => {
+      if (!active || gen !== generation || client !== current) return
+      current.stop()
+      client = null
+      schedule(gen, 'Radio disconnected')
+    })
+    app.setPluginStatus?.('Connecting to ' + host)
+    publish([{path: base + '.address', value: host}])
+    current.start()
+  }
+  function schedule(gen, message) {
+    app.setPluginStatus?.(message + '. Searching again in 15 seconds')
+    retry = setTimeout(() => search(gen), 15000)
+  }
+  async function search(gen) {
+    if (!active || gen !== generation) return
+    app.setPluginStatus?.('Searching for Fusion radios')
+    publish([{path: base + '.address', value: null}])
+    scan = new AbortController()
+    let radios
+    try {
+      radios = await discovery.discover(config.broadcast, 5000, scan.signal)
+    } catch (err) {
+      if (active && gen === generation) schedule(gen, err.message)
+      return
+    }
+    if (!active || gen !== generation) return
+    const matches = serial ? radios.filter(r => r.esn === serial) : radios
+    if (matches.length !== 1) {
+      const choices = radios.map(r => [r.name, r.esn, r.host].join(' ')).join(', ')
+      schedule(gen, (matches.length ? 'Multiple radios, specify ESN or IP' : 'No matching radio') +
+        (choices ? ' (' + choices + ')' : ''))
+      return
+    }
+    const radio = matches[0]
+    serial ||= radio.esn
+    connect(radio.host, gen)
+  }
   plugin.start = (options = {}) => {
+    if (active) plugin.stop()
     config = {host: '', instance: 'helm', zoneIds: zones, allowWrites: false, ...options}
+    config.host = (config.host || '').trim()
+    config.broadcast = (config.broadcast || '').trim() || '255.255.255.255'
+    serial = (config.esn || '').trim()
     const slug = v => typeof v === 'string' && /^[a-z][a-z0-9_-]*$/.test(v)
-    if (net.isIP(config.host) !== 4 || !slug(config.instance) ||
+    if ((config.host && net.isIP(config.host) !== 4) || net.isIP(config.broadcast) !== 4 || !slug(config.instance) ||
         !Array.isArray(config.zoneIds) || config.zoneIds.length !== 4 ||
         new Set(config.zoneIds).size !== 4 || !config.zoneIds.every(slug))
       throw new Error('Invalid IPv4 address, instance or zone IDs')
     base = 'entertainment.fusion.' + config.instance
     paths = config.zoneIds.map(z => base + '.zones.' + z)
-    client = new FusionClient({host: config.host})
-    client.on('status', report)
-    client.on('diagnostic', msg => app.debug?.('Fusion: ' + msg))
     generation++
     active = true
     if (typeof app.registerActionHandler === 'function') {
@@ -80,11 +132,14 @@ module.exports = function (app) {
         v => validVector(v) && v.every((n,i) => n <= client.limits[i]),
         v => client.setAll(v))
     } else app.error?.('Signal K action handlers unavailable; volume control disabled')
-    report(client.snapshot())
-    client.start()
+    report({online:false, name:null, zoneNames:[null,null,null,null]})
+    if (config.host) connect(config.host, generation)
+    else search(generation)
   }
   plugin.stop = () => {
     active = false
+    clearTimeout(retry)
+    scan?.abort()
     generation++
     if (client) client.stop()
     client = null
