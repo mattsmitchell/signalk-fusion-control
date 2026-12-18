@@ -1,6 +1,6 @@
 {
   "name": "signalk-fusion-control",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Signal K monitoring and control of Fusion Ethernet stereos",
   "main": "index.js",
   "license": "UNLICENSED",

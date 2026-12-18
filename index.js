@@ -25,7 +25,6 @@ module.exports = function (app) {
     type: 'object',
     properties: {
       host: {type: 'string', title: 'Fusion IPv4 override (blank for automatic discovery)', default: ''},
-      broadcast: {type: 'string', title: 'Discovery broadcast IPv4 address', default: '255.255.255.255'},
       esn: {type: 'string', title: 'Optional radio ESN for automatic discovery', default: ''},
       instance: {type: 'string', title: 'Stable Signal K device ID (not the stereo display name)', default: 'helm', pattern: '^[a-z][a-z0-9_-]*$'},
       zoneIds: {type: 'array', title: 'Stable IDs for zones 1–4', minItems: 4, maxItems: 4, uniqueItems: true,
@@ -36,6 +35,8 @@ module.exports = function (app) {
   function report(s) {
     const values = [{path: base + '.online', value: s.online},
       {path: base + '.name', value: s.name}]
+    for (const field of ['title', 'artist', 'album'])
+      values.push({path: base + '.track.' + field, value: s.online ? s.track?.[field] ?? null : null})
     for (let i = 0; i < 4; i++) {
       const root = paths[i]
       values.push({path: root + '.name', value: s.zoneNames[i]},
@@ -89,7 +90,7 @@ module.exports = function (app) {
     scan = new AbortController()
     let radios
     try {
-      radios = await discovery.discover(config.broadcast, 5000, scan.signal)
+      radios = await discovery.discover(5000, scan.signal)
     } catch (err) {
       if (active && gen === generation) schedule(gen, err.message)
       return
@@ -110,10 +111,9 @@ module.exports = function (app) {
     if (active) plugin.stop()
     config = {host: '', instance: 'helm', zoneIds: zones, allowWrites: false, ...options}
     config.host = (config.host || '').trim()
-    config.broadcast = (config.broadcast || '').trim() || '255.255.255.255'
     serial = (config.esn || '').trim()
     const slug = v => typeof v === 'string' && /^[a-z][a-z0-9_-]*$/.test(v)
-    if ((config.host && net.isIP(config.host) !== 4) || net.isIP(config.broadcast) !== 4 || !slug(config.instance) ||
+    if ((config.host && net.isIP(config.host) !== 4) || !slug(config.instance) ||
         !Array.isArray(config.zoneIds) || config.zoneIds.length !== 4 ||
         new Set(config.zoneIds).size !== 4 || !config.zoneIds.every(slug))
       throw new Error('Invalid IPv4 address, instance or zone IDs')

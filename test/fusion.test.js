@@ -161,3 +161,27 @@ test('late discovery cannot connect after stop',async t=>{
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(connect.mock.callCount(),0)
 })
+
+test('directed broadcasts only for eligible local private networks', () => {
+  const nic = (address, netmask='255.255.255.0', internal=false) => ({address,netmask,internal})
+  const list = discovery.networks({a:[nic('10.10.10.124'),nic('10.10.10.125'),
+    nic('172.16.1.1','255.255.240.0'),nic('172.31.10.1'),nic('192.168.4.130','255.255.255.128')],
+    b:[nic('172.15.1.1'),nic('172.32.0.1'),nic('192.169.0.1'),nic('100.64.1.1'),
+      nic('10.1.1.1','255.255.255.254'),nic('10.2.1.1','255.255.255.255'),
+      nic('10.4.4.1','255.0.255.0'),nic('10.6.1.1','255.255.255.0',true),
+      nic('192.168.4.2','255.0.0.0'),nic('::1')]})
+  assert.deepEqual(list.map(t=>t.broadcast),['10.10.10.255','172.16.15.255','172.31.10.255','192.168.4.255'])
+})
+test('captured title, UTF8 artist, album, title transition and disconnect',()=>{
+  const {socket,client}=clientFixture()
+  const meta=(cmd,s)=>report(cmd,[11,0,0,0,0,Buffer.byteLength(s),...Buffer.from(s),0])
+  try {
+    socket.emit('data',Buffer.from('ff120005800b0000000009312c2032204d616e790093','hex'))
+    socket.emit('data',Buffer.concat([meta(6,'Björk'),meta(7,'Album')]))
+    assert.deepEqual(client.snapshot().track,{title:'1, 2 Many',artist:'Björk',album:'Album'})
+    socket.emit('data',meta(5,'Next'))
+    assert.deepEqual(client.snapshot().track,{title:'Next'})
+    socket.destroy()
+    assert.deepEqual(client.snapshot().track,{})
+  } finally {client.stop()}
+})
