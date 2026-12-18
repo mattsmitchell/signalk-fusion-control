@@ -112,6 +112,7 @@ test('plugin publishes zone paths and refuses disabled writes', async t => {
     assert.equal(values.get(base+'.online'),true)
     assert.equal(values.get(base+'.zones.tower.volume'),11/24)
     assert.equal(handlers.get(base+'.zones.salon.volume')('vessels.self','',0.25,()=>{}).statusCode,403)
+    assert.equal(handlers.get(base+'.source.id')('vessels.self','',4,()=>{}).statusCode,403)
     assert.equal(socket.writes.length,1)
   } finally {plugin.stop()}
 })
@@ -184,4 +185,146 @@ test('captured title, UTF8 artist, album, title transition and disconnect',()=>{
     socket.destroy()
     assert.deepEqual(client.snapshot().track,{})
   } finally {client.stop()}
+})
+
+const sourceReport = (id, active, type, flags, name) =>
+  report(0x02, [id, active, type, flags, Buffer.byteLength(name), ...Buffer.from(name), 0])
+const aliasReport = (id, name) => report(0x56, [id, Buffer.byteLength(name), ...Buffer.from(name), 0])
+const sourceList = () => Buffer.concat([
+  Buffer.from('ff0800568003035353420094','hex'),
+  Buffer.from('ff0c000280030b02c504417578310034','hex'),
+  Buffer.from('ff0c000280040b02c504417578320030','hex'),
+  Buffer.from('ff0f0002800b0b110507416972506c617900ef','hex'),
+  Buffer.from('ff0c0002800c0b12850455506e50002d','hex'),
+  Buffer.from('ff0c00568004075369676e616c4b00a0','hex')
+])
+
+test('captured source reports distinguish described from active and support aliases', () => {
+  const p = new Parser()
+  const values = p.feed(sourceList()).map(decode)
+  assert.deepEqual(values[1], {type:'sourceInfo', id:3, activeId:11, sourceType:2, flags:197,nativeName:'Aux1'})
+  assert.deepEqual(values[0], {type:'sourceAlias', id:3, name:'SSB'})
+  assert.equal(decode(p.feed(report(0x02,[3,11,2,197,8,65,0]))[0]),null)
+  assert.equal(decode(p.feed(report(0x56,[3,2,65,0]))[0]),null)
+  const {client,socket} = clientFixture()
+  try {
+    socket.emit('data', sourceList())
+    assert.equal(client.snapshot().sourceId,11)
+    assert.equal(client.snapshot().source.name,'AirPlay')
+    assert.equal(client.snapshot().sources.find(s=>s.id===3).name,'SSB')
+    assert.equal(client.snapshot().sources.find(s=>s.id===4).name,'SignalK')
+    socket.emit('data',aliasReport(3,'Radio'))
+    assert.equal(client.snapshot().sources.find(s=>s.id===3).name,'Radio')
+    socket.emit('data',sourceReport(3,3,2,197,'Aux1'))
+    assert.equal(client.snapshot().source.name,'Radio')
+    socket.destroy()
+    assert.equal(client.snapshot().sourceId,null)
+    assert.deepEqual(client.snapshot().sources,[])
+  } finally {client.stop()}
+})
+
+test('source confirmation requires active ID, not described ID or track metadata', async () => {
+  const {client,socket} = clientFixture(100)
+  try {
+    socket.emit('data',sourceList())
+    let confirmed = false
+    const pending = client.setSource(4).then(v=>{confirmed=true;return v})
+    assert.equal(socket.writes.at(-1).toString('hex'),'ff030002000406')
+    socket.emit('data',sourceReport(4,11,2,197,'Aux2'))
+    socket.emit('data',report(0x04,[4, ...Array(18).fill(0)]))
+    socket.emit('data',report(0x1d,[4,4,9,11]))
+    await Promise.resolve()
+    assert.equal(confirmed,false)
+    await assert.rejects(client.setZone(0,3),/pending/)
+    socket.emit('data',sourceReport(11,4,17,4,'AirPlay'))
+    assert.equal(await pending,4)
+    assert.equal(client.snapshot().source.name,'SignalK')
+    await client.setSource(4)
+    assert.equal(socket.writes.length,2)
+    await assert.rejects(client.setSource(200),/advertised/)
+    await assert.rejects(client.setSource('4'),/advertised/)
+  } finally {client.stop()}
+})
+
+test('source timeout and disconnect never claim confirmation',async()=>{
+  const {client,socket}=clientFixture(20)
+  try {
+    socket.emit('data',sourceList())
+    await assert.rejects(client.setSource(3),/confirm the requested source/)
+    const pending=client.setSource(4)
+    socket.destroy()
+    await assert.rejects(pending,/disconnected/)
+  } finally {client.stop()}
+})
+
+test('source change clears old metadata, including unsolicited changes',()=>{
+  const {client,socket}=clientFixture()
+  const meta=(id,title)=>report(5,[id,0,0,0,0,Buffer.byteLength(title),...Buffer.from(title),0])
+  try {
+    socket.emit('data',sourceList())
+    socket.emit('data',meta(11,'Old track'))
+    assert.equal(client.snapshot().track.title,'Old track')
+    socket.emit('data',sourceReport(3,3,2,197,'Aux1'))
+    assert.deepEqual(client.snapshot().track,{})
+    socket.emit('data',meta(11,'Late AirPlay metadata'))
+    assert.deepEqual(client.snapshot().track,{})
+    socket.emit('data',meta(12,'New UPnP track'))
+    socket.emit('data',sourceReport(12,12,18,133,'UPnP'))
+    assert.equal(client.snapshot().track.title,'New UPnP track')
+  } finally {client.stop()}
+})
+
+test('source PUT permissions independent of volume; confirmed by native active ID',async t=>{
+  const socket=new MockSocket()
+  t.mock.method(net,'createConnection',()=>socket)
+  const handlers=new Map(), values=new Map()
+  const plugin=makePlugin({registerActionHandler:(_c,p,h)=>handlers.set(p,h),
+    handleMessage:(_id,msg)=>msg.updates[0].values.forEach(v=>values.set(v.path,v.value))})
+  try {
+    const base='entertainment.fusion.helm'
+    plugin.start({host:'127.0.0.1',allowSourceWrites:true})
+    socket.emit('connect')
+    const handler = handlers.get(base+'.source.id')
+    assert.equal(handler('','',4,()=>{}).statusCode,503)
+    socket.emit('data',sourceList())
+    assert.equal(values.get(base+'.source.id'),11)
+    assert.equal(values.get(base+'.source.name'),'AirPlay')
+    assert.equal(values.get(base+'.source.nativeName'),'AirPlay')
+    assert.equal(values.get(base+'.sources').find(s=>s.id===4).name,'SignalK')
+    assert.equal(handler('','',200,()=>{}).statusCode,400)
+    assert.equal(handlers.get(base+'.zoneVolumes')('','',[1,1,1,1],()=>{}).statusCode,403)
+    let response
+    const complete = new Promise(resolve=> response=handler('','',4,resolve))
+    assert.equal(response.statusCode,202)
+    socket.emit('data',sourceReport(4,4,2,197,'Aux2'))
+    assert.equal((await complete).statusCode,200)
+    assert.equal(values.get(base+'.source.id'),4)
+    assert.equal(values.get(base+'.source.name'),'SignalK')
+    assert.equal(values.get(base+'.source.nativeName'),'Aux2')
+    plugin.stop()
+    assert.equal(values.get(base+'.source.id'),null)
+  } finally {plugin.stop()}
+})
+
+test('native heartbeat refreshes source ID only and is throttled', t=>{
+  const socket=new MockSocket()
+  t.mock.method(net,'createConnection',()=>socket)
+  let now=100000
+  t.mock.method(Date,'now',()=>now)
+  const updates=[]
+  const plugin=makePlugin({handleMessage:(_id,msg)=>updates.push(msg.updates[0].values)})
+  try {
+    plugin.start({host:'127.0.0.1'})
+    socket.emit('connect')
+    socket.emit('data',sourceList())
+    const count=updates.length
+    now+=9999
+    socket.emit('data',report(0x20,[1]))
+    assert.equal(updates.length,count)
+    now++
+    socket.emit('data',report(0x20,[1]))
+    assert.deepEqual(updates.at(-1),[{path:'entertainment.fusion.helm.source.id',value:11}])
+    socket.emit('data',report(0x20,[1]))
+    assert.equal(updates.length,count+1)
+  } finally {plugin.stop()}
 })
